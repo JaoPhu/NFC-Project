@@ -9,14 +9,13 @@ def background_ftp_sync(interval=300):
     """
     Background Thread:
     ทำการส่งข้อมูลของการเติมเงิน หรือ ยอดเงินคงเหลือ หรือสถานะการเข้า-ออก ด่าน ไป update
-    ข้อมูลใน NFC Reader แต่ละด่าน โดยส่งเฉพาะข้อมูลที่มีการ update ผ่าน FTP server ทุก ๆ 5
-    นาที
+    ข้อมูลใน NFC Reader แต่ละด่าน โดยส่งเฉพาะข้อมูลที่มีการ update ผ่าน FTP server ทุก ๆ X วินาที
     """
     print(f"\n[FTP Sync Thread] เริ่มการซิงค์ข้อมูลพื้นหลังทุกๆ {interval} วินาที")
     while True:
         time.sleep(interval)
         print("\n-------------------------------------------------")
-        print("[FTP Sync Thread] กำลังรัน FTP ซิงค์ตามกำหนดเวลา 5 นาที...")
+        print(f"[FTP Sync Thread] กำลังรัน FTP ซิงค์ตามกำหนดเวลา {interval} วินาที...")
         sync_with_central()
         print("-------------------------------------------------\n")
 
@@ -82,9 +81,8 @@ def main():
     print("       ระบบทางด่วน - จุดบริการ 7-Eleven       ")
     print("-------------------------------------------------")
     
-    # Start the 5-minute FTP background thread
-    # 5 minutes = 300 seconds
-    sync_thread = threading.Thread(target=background_ftp_sync, args=(300,), daemon=True)
+    # Start the 2-minute (120 seconds) FTP background thread
+    sync_thread = threading.Thread(target=background_ftp_sync, args=(120,), daemon=True)
     sync_thread.start()
     
     # Download latest initially so we have the right start state
@@ -94,8 +92,13 @@ def main():
 
     try:
         reader = NFC_Reader()
+        if not reader.is_ready():
+            print("ไม่พบเครื่องอ่าน NFC ระบบจะใช้การป้อนข้อมูลจำลองแทน")
+            reader = None
+        else:
+            print(f"เชื่อมต่อเครื่องอ่าน NFC สำเร็จ: {reader.reader}")
     except Exception:
-        print("ไม่สามารถเชื่อมต่อเครื่องอ่าน NFC ได้ ระบบจะใช้การป้อนข้อมูลจำลองแทน")
+        print("เกิดข้อผิดพลาดในการเชื่อมต่อเครื่องอ่าน NFC ระบบจะใช้การป้อนข้อมูลจำลองแทน")
         reader = None
 
     print("\n[ระบบ] พร้อมทำงาน กรุณาแตะบัตรที่เครื่องอ่าน NFC ที่รอรับบริการหน้าเคาท์เตอร์ 7-Eleven...")
@@ -104,24 +107,31 @@ def main():
     while True:
         try:
             if reader:
+                if not waiting_printed:
+                    print("[NFC] กำลังรอการแตะบัตร...", end='\r')
+                    waiting_printed = True
+                
                 card_id = reader.read_uid()
                 
-                # If no card is detected, SCardTransmit returns empty string ""
                 if not card_id:
-                    if not waiting_printed:
-                        waiting_printed = True
-                    time.sleep(0.5)
+                    time.sleep(0.2)
                     continue
+                
+                # Clear the waiting line
+                print(" " * 40, end='\r')
+                reader_id = reader.reader_name
             else:
                 card_id = input("\n[จำลองการแตะบัตร] กรอก UID ของบัตร (หรือพิมพ์ 'q' เพื่อออก): ").strip()
                 if card_id.lower() == 'q':
                     break
+                reader_id = "MOCK_READER_711"
             
             if not card_id:
                 time.sleep(1)
                 continue
                 
             # Process Registration and Top-up
+            print(f"(Counter ID: {reader_id})")
             handle_card(card_id)
             
             time.sleep(3)

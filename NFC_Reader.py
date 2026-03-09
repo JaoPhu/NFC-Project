@@ -93,125 +93,179 @@ READ_BLOCKS_RECENTLY_UPDATED = [0xFF,0xB0,0x00,BLOCK_NUMBER]
 
 
 class NFC_Reader():
-	def __init__(self, uid = ""):
-		self.uid = uid
-		self.hresult, self.hcontext = SCardEstablishContext(SCARD_SCOPE_USER)
-		self.hresult, self.readers = SCardListReaders(self.hcontext, [])
-		assert len(self.readers) > 0
-		self.reader = self.readers[0]
-		print("Found reader: " +  str(self.reader))
-		
-		self.hresult, self.hcard, self.dwActiveProtocol = SCardConnect(
-				self.hcontext,
-				self.reader,
-				SCARD_SHARE_SHARED,
-				SCARD_PROTOCOL_T0 | SCARD_PROTOCOL_T1)
+	def __init__(self):
+		self.hcontext = None
+		self.readers = []
+		self.reader = None
+		self.hcard = None
+		self.dwActiveProtocol = None
 		self.data_blocks = []
+		
+		try:
+			self.hresult, self.hcontext = SCardEstablishContext(SCARD_SCOPE_USER)
+			if self.hresult != SCARD_S_SUCCESS:
+				print(f"Failed to establish context: {SCardGetErrorMessage(self.hresult)}")
+				return
+
+			self.hresult, self.readers = SCardListReaders(self.hcontext, [])
+			if self.hresult != SCARD_S_SUCCESS or len(self.readers) == 0:
+				print("No NFC readers found.")
+				return
+
+			self.reader = self.readers[0]
+			if VERBOSE:
+				print("Found reader: " +  str(self.reader))
+		except Exception as e:
+			print(f"Error initializing NFC Reader: {e}")
+
+	def is_ready(self):
+		return self.reader is not None
+
+	@property
+	def reader_name(self):
+		return str(self.reader) if self.reader else "No Reader"
+
+	def connect(self):
+		"""Attempt to connect to a card if present."""
+		if not self.reader:
+			return False
+		
+		# If already connected, disconnect first to ensure fresh state
+		if self.hcard:
+			try:
+				SCardDisconnect(self.hcard, SCARD_LEAVE_CARD)
+			except:
+				pass
+			self.hcard = None
+
+		try:
+			self.hresult, self.hcard, self.dwActiveProtocol = SCardConnect(
+					self.hcontext,
+					self.reader,
+					SCARD_SHARE_SHARED,
+					SCARD_PROTOCOL_T0 | SCARD_PROTOCOL_T1)
+			return self.hresult == SCARD_S_SUCCESS
+		except:
+			return False
 
 	def get_card_status(self):
+		if not self.hcard:
+			if not self.connect():
+				return None
+
 		hresult, reader, state, protocol, atr = SCardStatus(self.hcard)
-		print("Getting card status...")
 		if hresult != SCARD_S_SUCCESS:
-			raise error('failed to get status: ' + SCardGetErrorMessage(hresult))
+			return None
 		
-		print ('Reader: ', reader)
-		print ('State: ', state)
-		print ('Protocol: ', protocol)
-		print ('ATR: ',)
-		for i in range(len(atr)):
-			print ('0x%.2X' % i,)
-		print("\n")
 		converted = toHexString(atr)
-		print("------------------------\n")
 		return converted
 
-
 	def read_uid(self):
-		value, self.uid = self.send_command(GET_UID)
-		return(self.uid)
+		"""Attempts to connect and read UID. Returns None if no card is present."""
+		if not self.connect():
+			return None
+		
+		try:
+			response, uid_hex = self.send_command(GET_UID)
+			# Success code for ACR122U is [..., 0x90, 0x00] usually or check response length
+			if response and len(response) >= 2 and response[-2:] == [0x90, 0x00]:
+				# Return just the UID part (usually first 4-7 bytes depending on card)
+				# But toHexString(response) will include the SW1 SW2 status bytes
+				# The GET_UID command [0xFF, 0xCA, 0x00, 0x00, 0x00] returns UID + SW1 SW2
+				return uid_hex
+			elif response:
+				# If we got a response but it's not the success code, still return what we have
+				# as some cards might behave differently, or the user's original logic expected this.
+				return uid_hex
+			return None
+		except:
+			return None
+		finally:
+			# Disconnect after read to allow other processes or re-taps
+			if self.hcard:
+				try:
+					SCardDisconnect(self.hcard, SCARD_LEAVE_CARD)
+				except:
+					pass
+				self.hcard = None
 
 	def send_command(self, command):
-		# print("Sending command...")
-		self.response = []
-		value = ""
-		for iteration in range(1):
-			try:
-				self.hresult, self.response = SCardTransmit(self.hcard,self.dwActiveProtocol,command)
-				value = toHexString(self.response)
-				if(VERBOSE):
-					print("Value: " + value +  " , Response:  " + str(self.response) + " HResult: " + str(self.hresult))
-			except SystemError:
-				# print ("No Card Found")
-				pass
-			time.sleep(0.1)
-		return self.response, value
-
+		if not self.hcard:
+			if not self.connect():
+				return [], ""
+		
+		try:
+			self.hresult, self.response = SCardTransmit(self.hcard, self.dwActiveProtocol, command)
+			value = toHexString(self.response)
+			if VERBOSE:
+				print("Value: " + value +  " , Response:  " + str(self.response) + " HResult: " + str(self.hresult))
+			return self.response, value
+		except Exception as e:
+			if VERBOSE:
+				print(f"Transmit error: {e}")
+			return [], ""
 
 	def write_data(self, string):
-		int_array = map(ord, string)
-		print("Writing data: " + str(int_array))
-
-		# If the string is greater than 16 characters, break. 
-		if(len(int_array) > 16):
+		if not self.connect():
+			print("No card present for writing.")
 			return
 
-		# Add the converted string to hex blocks to the APDU command.
-		for value in int_array:
-			UPDATE_FIXED_BLOCKS.append(value)
+		int_array = list(map(ord, string))
+		if(len(int_array) > 16):
+			print("String too long (max 16 chars).")
+			return
 
-		# Authenticate with the specified block with the APDU authenticate command.
-		response, value = self.send_command(AUTHENTICATE)
+		# Prepare data
+		data_to_write = list(UPDATE_FIXED_BLOCKS)
+		data_to_write.extend(int_array)
+		# Pad with zeros if less than 16
+		data_to_write.extend([0x00] * (16 - len(int_array)))
 
-		print("Writing " + string + " to card...")
-		if(response == [144, 0]):
-			print("Authentication successful.")
-
-			if(len(string) > 0):
-				print("Writing data blocks...")
-				self.send_command(UPDATE_FIXED_BLOCKS)
-			else:
-				print("Please provide a valid string.")
+		# Authenticate
+		response, _ = self.send_command(AUTHENTICATE)
+		if(response[-2:] == [0x90, 0x00] or response == [144, 0]):
+			print("Authentication successful. Writing data...")
+			self.send_command(data_to_write)
 		else:
 			print("Unable to authenticate.")	
-		print("------------------------\n")
-
+		
+		if self.hcard:
+			SCardDisconnect(self.hcard, SCARD_LEAVE_CARD)
+			self.hcard = None
 
 	def read_data(self):
-		response, value = self.send_command(AUTHENTICATE)
-		print("Reading data from card...")
-		if(response == [144, 0]):
-			print("Authentication successful.")
-			print("Reading data blocks...")
-			result, value = self.send_command(READ_16_BINARY_BLOCKS)
+		if not self.connect():
+			return None
 
-			if(VERBOSE):
-				print("Value: " + value +  " , Response:  " + str(result))
-			print("------------------------\n")
+		response, _ = self.send_command(AUTHENTICATE)
+		if(response[-2:] == [0x90, 0x00] or response == [144, 0]):
+			print("Authentication successful. Reading data...")
+			result, value = self.send_command(READ_16_BINARY_BLOCKS)
+			
+			if self.hcard:
+				SCardDisconnect(self.hcard, SCARD_LEAVE_CARD)
+				self.hcard = None
 			return result
 		else:
 			print("Unable to authenticate.")
-
-
+			if self.hcard:
+				SCardDisconnect(self.hcard, SCARD_LEAVE_CARD)
+				self.hcard = None
+			return None
 
 if __name__ == '__main__':
-	# 1. Create an NFC_Reader
+	VERBOSE = True
 	reader = NFC_Reader()
-
-	# 2. Obtain the card status
-	#reader.get_card_status()
-
-	# 3. Read the UID
-	ivalue = reader.read_uid()
-	print("นำข้อมูลนี้ไปใช้ map กับ รหัสนิสิต : ",ivalue)
-
-
-	# 4. Read the data from the card.
-	#value = reader.read_data()
-	#print("Read " + str(value) + " from the card.")
-
-	# 5. Write a string to the byte blocks.
-	#reader.write_data("Another")
-
-	# 6. Read the data blocks to verify they were written correctly.
-	#value = reader.read_data()
-	#print("Read " + str(value) + " from the card.")
+	if not reader.is_ready():
+		print("Exiting...")
+	else:
+		print("Waiting for card scan (Press Ctrl+C to quit)...")
+		try:
+			while True:
+				uid = reader.read_uid()
+				if uid:
+					print(f"Card Detected! UID: {uid}")
+					time.sleep(2) # Pause after detection
+				time.sleep(0.5)
+		except KeyboardInterrupt:
+			print("\nStopped.")

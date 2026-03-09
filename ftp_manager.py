@@ -33,26 +33,43 @@ def download_central_db():
         print(f"Error downloading from FTP: {e}")
         return None
 
-def upload_central_db(local_path):
+def download_file_from_ftp(filename):
     try:
         ftp = ftplib.FTP()
         ftp.connect(FTP_HOST, FTP_PORT, timeout=10)
         ftp.login(FTP_USER, FTP_PASS)
-        
         ftp.set_pasv(False)
+        try:
+            ftp.cwd(FTP_USER)
+        except:
+            pass
+            
+        local_path = os.path.join(SYNC_DIR, filename)
+        with open(local_path, 'wb') as f:
+            ftp.retrbinary(f'RETR {filename}', f.write)
         
+        ftp.quit()
+        return local_path
+    except Exception:
+        return None
+
+def upload_file_to_ftp(local_path, remote_filename):
+    try:
+        ftp = ftplib.FTP()
+        ftp.connect(FTP_HOST, FTP_PORT, timeout=10)
+        ftp.login(FTP_USER, FTP_PASS)
+        ftp.set_pasv(False)
         try:
             ftp.cwd(FTP_USER)
         except:
             pass
             
         with open(local_path, 'rb') as f:
-            ftp.storbinary('STOR card_master.json', f)
+            ftp.storbinary(f'STOR {remote_filename}', f)
         
         ftp.quit()
         return True
-    except Exception as e:
-        print(f"Error uploading to FTP: {e}")
+    except Exception:
         return False
 
 def sync_with_central():
@@ -94,25 +111,52 @@ def sync_with_central():
             }
         has_changes = True
 
-    # Note: We are currently only syncing the card_master (balances/registration).
-    # If the assignment requires Central DB to also hold log history, 
-    # we would append unsynced['travel_logs'] and unsynced['topup_logs'] 
-    # to separated json files on the FTP in a similar manner.
-    if unsynced['travel_logs'] or unsynced['topup_logs']:
-        has_changes = True # We ack changes exist, even if logs aren't in this specific JSON
+    # 3. Handle Travel Logs
+    travel_json_path = download_file_from_ftp('travel_logs.json')
+    if travel_json_path and os.path.exists(travel_json_path):
+        with open(travel_json_path, 'r') as f:
+            travel_data = json.load(f)
+    else:
+        travel_data = []
 
-    # 3. Upload back to central if changes occurred
+    # Use a dictionary to merge logs by ID to prevent duplicates
+    # Since IDs are local auto-increments, we use a combination of (card_id, entry_time) 
+    # as a "natural" key if ID collisions are possible across different readers.
+    # However, for now, we'll stick to ID merging as requested for the single-machine test.
+    travel_dict = {log['id']: log for log in travel_data if 'id' in log}
+
+    if unsynced['travel_logs']:
+        for log in unsynced['travel_logs']:
+            # Replace or Add
+            if log['id'] in travel_dict:
+                print(f"[Sync] อัปเดตข้อมูลเดิม ID: {log['id']} (สถานะ: {log['status']})")
+            else:
+                print(f"[Sync] เพิ่มข้อมูลใหม่ ID: {log['id']}")
+            travel_dict[log['id']] = log
+        has_changes = True
+    
+    travel_data = sorted(travel_dict.values(), key=lambda x: x['id'])
+    
+    # 4. Upload back to central if changes occurred
     if has_changes:
+        # Sync Master Card Data
         updated_master_data = list(master_dict.values())
         sync_file = os.path.join(SYNC_DIR, 'card_master_sync.json')
         with open(sync_file, 'w') as f:
             json.dump(updated_master_data, f, indent=4)
         
-        if upload_central_db(sync_file):
+        upload_file_to_ftp(sync_file, 'card_master.json')
+
+        # Sync Travel Logs
+        travel_sync_file = os.path.join(SYNC_DIR, 'travel_logs_sync.json')
+        with open(travel_sync_file, 'w') as f:
+            json.dump(travel_data, f, indent=4)
+        
+        if upload_file_to_ftp(travel_sync_file, 'travel_logs.json'):
             mark_synced()
-            print("Successfully synced with Central DB.")
+            print("Successfully synced all data with Central DB.")
         else:
-            print("Failed to upload synced Central DB.")
+            print("Failed to upload synced data.")
     else:
         print("No local changes to sync.")
         
@@ -126,28 +170,47 @@ def update_local_db_from_central():
     if not local_master_path or not os.path.exists(local_master_path):
         print("Central DB not found on FTP. Attempting to seed from local card_master.json...")
         if os.path.exists('card_master.json'):
-            if upload_central_db('card_master.json'):
+            if upload_file_to_ftp('card_master.json', 'card_master.json'):
                 print("Seeded FTP with initial local card_master.json.")
             local_master_path = 'card_master.json'
         else:
             print("No local card_master.json found to seed.")
             return
 
+    # Sync Cards
     with open(local_master_path, 'r') as f:
         master_data = json.load(f)
             
-        conn = get_connection()
-        c = conn.cursor()
-        for item in master_data:
+    conn = get_connection()
+    c = conn.cursor()
+    for item in master_data:
+        c.execute('''
+            INSERT INTO cards (card_id, balance, email, is_registered, synced) 
+            VALUES (?, ?, ?, ?, 1)
+            ON CONFLICT(card_id) DO UPDATE SET 
+            balance=?, email=?, is_registered=?, synced=1
+        ''', (
+            item['card_id'], item['balance'], item.get('email'), item.get('is_registered', 0),
+            item['balance'], item.get('email'), item.get('is_registered', 0)
+        ))
+    
+    # Sync Travel Logs
+    travel_json_path = download_file_from_ftp('travel_logs.json')
+    if travel_json_path and os.path.exists(travel_json_path):
+        with open(travel_json_path, 'r') as f:
+            travel_data = json.load(f)
+        for log in travel_data:
             c.execute('''
-                INSERT INTO cards (card_id, balance, email, is_registered, synced) 
-                VALUES (?, ?, ?, ?, 1)
-                ON CONFLICT(card_id) DO UPDATE SET 
-                balance=?, email=?, is_registered=?, synced=1
+                INSERT INTO travel_logs (id, card_id, entry_station, entry_reader_id, entry_time, exit_station, exit_reader_id, exit_time, fee, status, synced)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                ON CONFLICT(id) DO UPDATE SET
+                exit_station=excluded.exit_station, exit_reader_id=excluded.exit_reader_id, exit_time=excluded.exit_time, 
+                fee=excluded.fee, status=excluded.status, synced=1
             ''', (
-                item['card_id'], item['balance'], item.get('email'), item.get('is_registered', 0),
-                item['balance'], item.get('email'), item.get('is_registered', 0)
+                log['id'], log['card_id'], log['entry_station'], log.get('entry_reader_id'), log['entry_time'],
+                log.get('exit_station'), log.get('exit_reader_id'), log.get('exit_time'), log.get('fee', 0), log['status']
             ))
-        conn.commit()
-        conn.close()
-        print("Updated local database with Central DB items.")
+
+    conn.commit()
+    conn.close()
+    print("Updated local database with Central DB items (Cards & Travel Logs).")

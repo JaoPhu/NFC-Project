@@ -39,7 +39,7 @@ def check_and_open_gate(card_id, transit_log):
     
     return fee
 
-def process_payment_and_sync(card_id, transit_log, fee):
+def process_payment_and_sync(card_id, transit_log, fee, reader_id):
     """
     Thread 2 (C, D):
     C. ทำการหักยอดค่าทางด่วนออกจากยอดเงินคงเหลือ
@@ -49,15 +49,20 @@ def process_payment_and_sync(card_id, transit_log, fee):
         print("[Thread 2] ข้อมูลการเดินทางไม่ครบถ้วน ยกเลิกการหักเงินและซิงก์ข้อมูล")
         return
         
-    print(f"[Thread 2] กำลังดำเนินการตัดเงินสำหรับบัตร {card_id}...")
+    print(f"[Thread 2] กำลังดำเนินการตัดเงินสำหรับบัตร {card_id} (Reader: {reader_id})...")
     
     # C. Deduct balance
     deduct_balance(card_id, fee)
-    print(f"[Thread 2] หักเงินไป {fee:.2f} บาท จากยอดคงเหลือ")
+    
+    # Get updated balance to display
+    updated_card = get_card(card_id)
+    new_balance = updated_card['balance'] if updated_card else 0.0
+    
+    print(f"[Thread 2] หักเงินไป {fee:.2f} บาท (ยอดคงเหลือปัจจุบัน: {new_balance:.2f} บาท)")
     
     # D. Record locally and push to Central DB
     print(f"[Thread 2] กำลังบันทึกข้อมูลการออกลงฐานข้อมูล Local...")
-    record_exit(transit_log['id'], STATION_NAME, fee)
+    record_exit(transit_log['id'], STATION_NAME, fee, reader_id)
     
     print("[Thread 2] กำลังซิงค์ข้อมูลใหม่ไปยัง FTP Server...")
     sync_with_central()
@@ -74,8 +79,13 @@ def main():
     
     try:
         reader = NFC_Reader()
+        if not reader.is_ready():
+            print("ไม่พบเครื่องอ่าน NFC ระบบจะใช้การป้อนข้อมูลจำลองแทน")
+            reader = None
+        else:
+            print(f"เชื่อมต่อเครื่องอ่าน NFC สำเร็จ: {reader.reader}")
     except Exception:
-        print("ไม่สามารถเชื่อมต่อเครื่องอ่าน NFC ได้ ระบบจะใช้การป้อนข้อมูลจำลองแทน")
+        print("เกิดข้อผิดพลาดในการเชื่อมต่อเครื่องอ่าน NFC ระบบจะใช้การป้อนข้อมูลจำลองแทน")
         reader = None
 
     print("\n[ระบบ] พร้อมทำงาน กรุณาแตะบัตรที่เครื่องอ่าน NFC...")
@@ -84,18 +94,24 @@ def main():
     while True:
         try:
             if reader:
+                if not waiting_printed:
+                    print("[NFC] กำลังรอการแตะบัตร...", end='\r')
+                    waiting_printed = True
+                
                 card_id = reader.read_uid()
                 
-                # If no card is detected, SCardTransmit returns empty string ""
                 if not card_id:
-                    if not waiting_printed:
-                        waiting_printed = True
-                    time.sleep(0.5)
+                    time.sleep(0.2)
                     continue
+                
+                # Clear the waiting line
+                print(" " * 40, end='\r')
+                reader_id = reader.reader_name
             else:
                 card_id = input("\n[จำลองการแตะบัตร] กรอก UID ของบัตร (หรือพิมพ์ 'q' เพื่อออก): ").strip()
                 if card_id.lower() == 'q':
                     break
+                reader_id = "MOCK_READER_EXIT"
             
             if not card_id:
                 time.sleep(1)
@@ -127,7 +143,7 @@ def main():
             def t2_worker():
                 # Wait for T1 to calculate the fee (A) before we can deduct (C)
                 event_fee_calculated.wait()
-                process_payment_and_sync(card_id, transit_log, shared_data['fee'])
+                process_payment_and_sync(card_id, transit_log, shared_data['fee'], reader_id)
             
             t1 = threading.Thread(target=t1_worker)
             t2 = threading.Thread(target=t2_worker)

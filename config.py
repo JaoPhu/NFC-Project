@@ -16,12 +16,26 @@ FTP_USER = 'admin'
 FTP_PASS = '1234'
 
 # -------- Email Configuration (for OTP) --------
-# Please replace with your actual email and app password for testing
 SMTP_SERVER = "smtp.gmail.com"
 SMTP_PORT = 587
-# Examples: "your_email@gmail.com", "your_app_password"
-EMAIL_SENDER = "test_sender@example.com" 
-EMAIL_PASSWORD = "test_password" 
+
+# Default placeholders
+EMAIL_SENDER = "test_sender@example.com"
+EMAIL_PASSWORD = "test_password"
+
+# Load from .env if it exists
+if os.path.exists('.env'):
+    with open('.env', 'r') as f:
+        for line in f:
+            line = line.strip()
+            if '=' in line and not line.startswith('#'):
+                key, value = line.split('=', 1)
+                key = key.strip()
+                value = value.strip()
+                if key == 'EMAIL_SENDER':
+                    EMAIL_SENDER = value
+                elif key == 'EMAIL_PASSWORD':
+                    EMAIL_PASSWORD = value
 
 # Ensure the sync directory exists
 if not os.path.exists(SYNC_DIR):

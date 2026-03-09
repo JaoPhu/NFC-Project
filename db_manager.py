@@ -25,8 +25,10 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             card_id TEXT,
             entry_station TEXT,
+            entry_reader_id TEXT,
             entry_time DATETIME DEFAULT CURRENT_TIMESTAMP,
             exit_station TEXT,
+            exit_reader_id TEXT,
             exit_time DATETIME,
             fee REAL DEFAULT 0,
             status TEXT DEFAULT 'IN_TRANSIT', -- 'IN_TRANSIT' or 'COMPLETED'
@@ -44,6 +46,19 @@ def init_db():
             synced INTEGER DEFAULT 0
         )
     ''')
+
+    conn.commit()
+
+    # --- Migration: Add new columns if they don't exist ---
+    try:
+        c.execute("ALTER TABLE travel_logs ADD COLUMN entry_reader_id TEXT")
+    except sqlite3.OperationalError:
+        pass # Column already exists
+    
+    try:
+        c.execute("ALTER TABLE travel_logs ADD COLUMN exit_reader_id TEXT")
+    except sqlite3.OperationalError:
+        pass # Column already exists
 
     conn.commit()
     conn.close()
@@ -91,16 +106,16 @@ def deduct_balance(card_id, amount):
     conn.close()
 
 # ---- Travel Operations ----
-def record_entry(card_id, station):
+def record_entry(card_id, station, reader_id="Unknown"):
     conn = get_connection()
     c = conn.cursor()
     # Check if there is an unresolved transit block
-    c.execute("UPDATE travel_logs SET status='CANCELLED' WHERE card_id=? AND status='IN_TRANSIT'", (card_id,))
+    c.execute("UPDATE travel_logs SET status='CANCELLED', synced=0 WHERE card_id=? AND status='IN_TRANSIT'", (card_id,))
     
     c.execute('''
-        INSERT INTO travel_logs (card_id, entry_station) 
-        VALUES (?, ?)
-    ''', (card_id, station))
+        INSERT INTO travel_logs (card_id, entry_station, entry_reader_id) 
+        VALUES (?, ?, ?)
+    ''', (card_id, station, reader_id))
     conn.commit()
     conn.close()
 
@@ -111,17 +126,23 @@ def get_active_transit(card_id):
     row = c.fetchone()
     conn.close()
     if row:
-        return {'id': row[0], 'card_id': row[1], 'entry_station': row[2], 'entry_time': row[3]}
+        return {
+            'id': row[0], 
+            'card_id': row[1], 
+            'entry_station': row[2], 
+            'entry_reader_id': row[3],
+            'entry_time': row[4]
+        }
     return None
 
-def record_exit(log_id, exit_station, fee):
+def record_exit(log_id, exit_station, fee, reader_id="Unknown"):
     conn = get_connection()
     c = conn.cursor()
     c.execute('''
         UPDATE travel_logs 
-        SET exit_station = ?, exit_time = CURRENT_TIMESTAMP, fee = ?, status = 'COMPLETED' 
+        SET exit_station = ?, exit_reader_id = ?, exit_time = CURRENT_TIMESTAMP, fee = ?, status = 'COMPLETED', synced = 0 
         WHERE id = ?
-    ''', (exit_station, fee, log_id))
+    ''', (exit_station, reader_id, fee, log_id))
     conn.commit()
     conn.close()
 
@@ -134,8 +155,8 @@ def get_unsynced_data():
     c.execute("SELECT card_id, balance, email, is_registered FROM cards WHERE synced = 0")
     data['cards'] = [{'card_id': r[0], 'balance': r[1], 'email': r[2], 'is_registered': r[3]} for r in c.fetchall()]
     
-    c.execute("SELECT id, card_id, entry_station, entry_time, exit_station, exit_time, fee, status FROM travel_logs WHERE synced = 0")
-    data['travel_logs'] = [{'id': r[0], 'card_id': r[1], 'entry_station': r[2], 'entry_time': r[3], 'exit_station': r[4], 'exit_time': r[5], 'fee': r[6], 'status': r[7]} for r in c.fetchall()]
+    c.execute("SELECT id, card_id, entry_station, entry_reader_id, entry_time, exit_station, exit_reader_id, exit_time, fee, status FROM travel_logs WHERE synced = 0")
+    data['travel_logs'] = [{'id': r[0], 'card_id': r[1], 'entry_station': r[2], 'entry_reader_id': r[3], 'entry_time': r[4], 'exit_station': r[5], 'exit_reader_id': r[6], 'exit_time': r[7], 'fee': r[8], 'status': r[9]} for r in c.fetchall()]
     
     c.execute("SELECT id, card_id, amount, topup_time FROM topup_logs WHERE synced = 0")
     data['topup_logs'] = [{'id': r[0], 'card_id': r[1], 'amount': r[2], 'topup_time': r[3]} for r in c.fetchall()]

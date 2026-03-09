@@ -1,7 +1,7 @@
 import time
 import threading
 from NFC_Reader import NFC_Reader
-from db_manager import get_card, record_entry
+from db_manager import get_card, record_entry, get_active_transit
 from ftp_manager import update_local_db_from_central, sync_with_central
 
 # Assuming station name for this entry gate
@@ -14,6 +14,15 @@ def check_balance_and_open_gate(card_id):
     B. หากมียอดเงินคงเหลือ 200 ขึ้นไป ให้แสดงยอดเงินคงเหลือที่หน้าจอ รวมทั้งส่งสัญญาณไปเปิดไม้กั้น
     """
     print(f"[Thread 1] กำลังตรวจสอบยอดเงินของบัตร {card_id}...")
+    
+    # Extra Check: Is the card already in transit?
+    active = get_active_transit(card_id)
+    if active:
+        print(f"[Thread 1] บัตรนี้มีการแตะเข้าที่ด่าน {active['entry_station']} ค้างอยู่!")
+        print("[Thread 1] กรุณาแตะบัตรที่ด่านขาออกก่อนเข้าใหม่")
+        print("[Thread 1] ❌ ไม้กั้นยังคง ปิด อยู่\n")
+        return False
+
     card = get_card(card_id)
     
     if not card:
@@ -32,13 +41,13 @@ def check_balance_and_open_gate(card_id):
         print("[Thread 1] 🟢 สัญญาณ: เปิดไม้กั้น\n")
         return True
 
-def record_and_sync(card_id):
+def record_and_sync(card_id, reader_id):
     """
     Thread 2 (C):
     C. บันทึกด่านที่เข้าลงในเครื่อง NFC Reader และส่งข้อมูลไปยังฐานข้อมูลกลาง
     """
-    print(f"[Thread 2] กำลังบันทึกข้อมูลการเข้าที่ด่าน {STATION_NAME} สำหรับบัตร {card_id}...")
-    record_entry(card_id, STATION_NAME)
+    print(f"[Thread 2] กำลังบันทึกข้อมูลการเข้าที่ด่าน {STATION_NAME} (Reader: {reader_id})...")
+    record_entry(card_id, STATION_NAME, reader_id)
     print("[Thread 2] บันทึกข้อมูลลงฐานข้อมูล Local สำเร็จ")
     
     # Push/Sync data to FTP Central Database
@@ -58,8 +67,13 @@ def main():
     
     try:
         reader = NFC_Reader()
+        if not reader.is_ready():
+            print("ไม่พบเครื่องอ่าน NFC ระบบจะใช้การป้อนข้อมูลจำลองแทน")
+            reader = None
+        else:
+            print(f"เชื่อมต่อเครื่องอ่าน NFC สำเร็จ: {reader.reader}")
     except Exception as e:
-        print("ไม่สามารถเชื่อมต่อเครื่องอ่าน NFC ได้ ระบบจะใช้การป้อนข้อมูลจำลองแทน")
+        print(f"เกิดข้อผิดพลาดในการเชื่อมต่อเครื่องอ่าน NFC: {e}")
         reader = None
 
     print("\n[ระบบ] พร้อมทำงาน กรุณาแตะบัตรที่เครื่องอ่าน NFC...")
@@ -68,19 +82,24 @@ def main():
     while True:
         try:
             if reader:
+                if not waiting_printed:
+                    print("[NFC] กำลังรอการแตะบัตร...", end='\r')
+                    waiting_printed = True
+                
                 card_id = reader.read_uid()
                 
-                # If no card is detected, SCardTransmit returns empty string ""
                 if not card_id:
-                    if not waiting_printed:
-                        # Optional: Print waiting only once to avoid console spam
-                        waiting_printed = True
-                    time.sleep(0.5)
+                    time.sleep(0.2)
                     continue
+                
+                # Clear the waiting line
+                print(" " * 40, end='\r')
+                reader_id = reader.reader_name
             else:
                 card_id = input("\n[จำลองการแตะบัตร] กรอก UID ของบัตร (หรือพิมพ์ 'q' เพื่อออก): ").strip()
                 if card_id.lower() == 'q':
                     break
+                reader_id = "MOCK_READER_ENTRY"
             
             if not card_id:
                 time.sleep(1)
@@ -88,18 +107,30 @@ def main():
                 
             print(f"\n--- ตรวจพบบัตร: {card_id} ---")
             
-            # Start Thread 1 (Check balance & Open Gate)
-            t1 = threading.Thread(target=check_balance_and_open_gate, args=(card_id,))
+            # Shared data for synchronization
+            shared_data = {'can_proceed': False}
+            event_validation_done = threading.Event()
+
+            def t1_worker():
+                shared_data['can_proceed'] = check_balance_and_open_gate(card_id)
+                event_validation_done.set()
+                
+            def t2_worker():
+                # Wait for validation (Thread 1) to finish
+                event_validation_done.wait()
+                if shared_data['can_proceed']:
+                    record_and_sync(card_id, reader_id)
+                else:
+                    print("[Thread 2] ⛔ ข้ามการบันทึกข้อมูลเนื่องจากบัตรไม่ผ่านการตรวจสอบ")
             
-            # Start Thread 2 (Record entry & Sync to FTP)
-            t2 = threading.Thread(target=record_and_sync, args=(card_id,))
+            # Start Threads
+            t1 = threading.Thread(target=t1_worker)
+            t2 = threading.Thread(target=t2_worker)
             
-            # Run threads
             t1.start()
             t2.start()
             
             # Wait for them to finish before taking the next card to keep console clean
-            
             t1.join()
             t2.join()
             
